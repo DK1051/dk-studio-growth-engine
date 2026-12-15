@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import { analyzeHtml } from "../site";
 import { buildFindings, buildScores, classifyBusiness } from "../findings";
-import { normalizeUrl, rateLimit } from "../guards";
+import { fetchPublicPage, normalizeUrl, rateLimit } from "../guards";
 import type { BusinessProfile, CompetitorEntry, SiteChecks } from "../types";
 
 function seed(over: Partial<SiteChecks> = {}): SiteChecks {
@@ -206,5 +206,89 @@ describe("guards", () => {
     for (let i = 0; i < 6; i++) expect(rateLimit("t:me", 6, 1000)).toBe(true);
     expect(rateLimit("t:me", 6, 1000)).toBe(false);
     expect(rateLimit("t:other", 6, 1000)).toBe(true);
+  });
+});
+
+describe("redirect and host-name guards", () => {
+  /** Replace fetch with a table of canned responses for one test. */
+  async function withFetch<T>(
+    routes: Record<string, Response>,
+    run: (seen: string[]) => Promise<T>,
+  ): Promise<T> {
+    const real = globalThis.fetch;
+    const seen: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      seen.push(url);
+      expect(init?.redirect).toBe("manual");
+      const hit = routes[url];
+      if (!hit) throw new Error(`unexpected fetch: ${url}`);
+      return hit;
+    }) as typeof fetch;
+    try {
+      return await run(seen);
+    } finally {
+      globalThis.fetch = real;
+    }
+  }
+
+  const redirectTo = (location: string) =>
+    new Response(null, { status: 302, headers: { location } });
+
+  it("refuses a redirect to an internal address and never requests it", async () => {
+    await withFetch(
+      { "https://example-restaurant.ca/": redirectTo("http://127.0.0.1/admin") },
+      async (seen) => {
+        await expect(fetchPublicPage("https://example-restaurant.ca/")).rejects.toThrow();
+        expect(seen).toEqual(["https://example-restaurant.ca/"]);
+      },
+    );
+  });
+
+  it("refuses a redirect to a cloud metadata name", async () => {
+    await withFetch(
+      {
+        "https://example-restaurant.ca/": redirectTo(
+          "http://metadata.google.internal/computeMetadata/v1/",
+        ),
+      },
+      async () => {
+        await expect(fetchPublicPage("https://example-restaurant.ca/")).rejects.toThrow();
+      },
+    );
+  });
+
+  it("follows a redirect to another public address and reports where it ended", async () => {
+    await withFetch(
+      {
+        "https://example-restaurant.ca/": redirectTo("https://www.example-restaurant.ca/home"),
+        "https://www.example-restaurant.ca/home": new Response("<title>ok</title>", {
+          status: 200,
+        }),
+      },
+      async () => {
+        const out = await fetchPublicPage("https://example-restaurant.ca/");
+        expect(out.finalUrl).toBe("https://www.example-restaurant.ca/home");
+        expect(out.text).toContain("ok");
+      },
+    );
+  });
+
+  it("stops after too many redirects", async () => {
+    await withFetch(
+      { "https://loop.example-restaurant.ca/": redirectTo("https://loop.example-restaurant.ca/") },
+      async () => {
+        await expect(fetchPublicPage("https://loop.example-restaurant.ca/")).rejects.toThrow(
+          "Too many redirects",
+        );
+      },
+    );
+  });
+
+  it("refuses trailing-dot and internal host names", () => {
+    expect(() => normalizeUrl("http://localhost./")).toThrow();
+    expect(() => normalizeUrl("http://metadata.google.internal/")).toThrow();
+    expect(() => normalizeUrl("http://app.localhost/")).toThrow();
+    expect(() => normalizeUrl("https://example-restaurant.ca./").hostname).not.toThrow();
   });
 });
