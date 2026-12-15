@@ -5,7 +5,7 @@
  */
 
 import type { SiteChecks } from "./types";
-import { fetchCapped, normalizeUrl } from "./guards";
+import { fetchPublicPage, normalizeUrl } from "./guards";
 
 const ORDERING_PROVIDERS: [string, string][] = [
   ["doordash.com", "DoorDash"],
@@ -83,17 +83,17 @@ export async function checkSite(rawUrl: string): Promise<SiteChecks> {
     contactFormLikely: false,
   };
 
-  let res: Response, text: string, ttfbMs: number;
+  let res: Response, text: string, ttfbMs: number, finalUrl: string;
   try {
-    ({ res, text, ttfbMs } = await fetchCapped(url.toString(), { timeoutMs: 10_000 }));
+    ({ res, text, ttfbMs, finalUrl } = await fetchPublicPage(url.toString(), {
+      timeoutMs: 10_000,
+    }));
   } catch {
     // https failed — try http downgrade once for old sites, still flagged as not-https
     if (url.protocol === "https:") {
       try {
         const httpUrl = url.toString().replace(/^https:/, "http:");
-        ({ res, text, ttfbMs } = await fetchCapped(httpUrl, { timeoutMs: 8_000 }));
-        base.https = false;
-        base.finalUrl = httpUrl;
+        ({ res, text, ttfbMs, finalUrl } = await fetchPublicPage(httpUrl, { timeoutMs: 8_000 }));
       } catch {
         return base;
       }
@@ -101,6 +101,9 @@ export async function checkSite(rawUrl: string): Promise<SiteChecks> {
       return base;
     }
   }
+  // Report where the visitor ends up, after any redirects.
+  base.finalUrl = finalUrl;
+  base.https = finalUrl.startsWith("https:");
 
   base.reachable = res.ok;
   base.status = res.status;
